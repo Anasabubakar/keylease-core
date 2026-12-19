@@ -605,8 +605,8 @@ Every state-changing entry point other than the ones listed below — `set_token
 `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`,
 `approve_early_cancel`, `settle_lease`, `settle_lease_attested` and
 `revoke_expired_lease` — first checks that the stored schema equals
-`SCHEMA_VERSION`. Otherwise it returns `SchemaMigrationRequired` (data older than
-the code) or `SchemaVersionUnsupported` (data newer than the code). `init`,
+`SCHEMA_VERSION`. Otherwise it returns `SchemaMigrationRequired` (38; data older
+than the code) or `SchemaVersionUnsupported` (39; data newer than the code). `init`,
 `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`,
 `bump_service`, `bump_lease` and every view are not gated.
 
@@ -677,6 +677,30 @@ Block new commitments during an incident. Admin only.
   `create_lease_for`. It never blocks `settle_lease` / `finalize_settlement`,
   consumer revocation, or their refunds: escrow must stay releasable. An absent
   flag means unpaused, so an upgrade needs no migration.
+
+#### Pause coverage for every entry point
+
+The pause is a new-commitment gate, not a general write lock. Every exported
+entry point is accounted for below. `ContractPaused` is error **44**; it is
+returned by the four blocked calls before they can create a service, change its
+active flag, or transfer a lease deposit.
+
+| Pause behavior | Entry points | Token movement while paused | Pause-specific error |
+| --- | --- | --- | --- |
+| Blocked | `register_service`, `set_service_active`, `create_lease`, `create_lease_for` | None; lease creation is rejected before token transfer. | `ContractPaused` (44) |
+| Emergency control | `pause`, `unpause` | None. | None |
+| Registry and upgrade administration | `init`, `set_token`, `set_protocol_fee`, `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`, `propose_admin`, `cancel_admin_transfer`, `accept_admin` | None. | None |
+| Service changes | `update_service`, `set_service_attestor` | None. | None |
+| Lease requests and records | `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
+| Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
+| Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
+| Read-only views | `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; views do not extend storage TTLs. | None |
+
+All unblocked entry points still enforce their ordinary authorization,
+preconditions, schema checks, and errors. In particular, the admin can still
+change configuration while paused; `update_service` and `set_service_attestor`
+remain available; and consumers, providers, or keepers can complete settlement
+and refund paths. These operations do not clear the pause flag.
 
 ### `unpause`
 

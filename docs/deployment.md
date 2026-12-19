@@ -347,15 +347,16 @@ The registry records which storage schema its data conforms to
 (`schema_version()`, stored under `DataKey::SchemaVersion`), and every Wasm
 knows which schema it was built for (`code_schema_version()`, and the
 `storageSchemaVersion` metadata on the uploaded Wasm). When the two differ, the
-registry is **stopped**: `set_token`, `register_service`, `set_service_active`,
-`create_lease`, `settle_lease` and `revoke_expired_lease` revert, and no value
-can move.
+registry is **stopped**: schema-gated state-changing entry points return the
+schema error, so ordinary lease and service operations cannot proceed. Upgrade
+administration, `migrate`, `bump_service`, `bump_lease`, and every read-only view
+remain available.
 
 | Stored vs. code | State | Error | Way out |
 | --- | --- | --- | --- |
 | equal | running | — | — |
-| stored older | stopped | `SchemaMigrationRequired` (29) | admin runs `migrate` |
-| stored newer (a downgrade) | stopped | `SchemaVersionUnsupported` (30) | reinstall the newer Wasm; `migrate` refuses |
+| stored older | stopped | `SchemaMigrationRequired` (38) | admin runs `migrate` |
+| stored newer (a downgrade) | stopped | `SchemaVersionUnsupported` (39) | reinstall the newer Wasm; `migrate` refuses |
 
 `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`,
 `bump_service`, `bump_lease` and every read-only view stay available while
