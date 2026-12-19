@@ -439,6 +439,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
 | `get_lease` | `(lease_id: u64) -> Result<Lease, Error>` | Fetch a lease. |
+| `get_lease_bundle` | `(lease_id: u64) -> Result<LeaseBundle, Error>` | Fetch a lease and its derived admission state in a single read. |
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
@@ -698,7 +699,7 @@ active flag, or transfer a lease deposit.
 | Lease requests and records | `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; views do not extend storage TTLs. | None |
+| Read-only views | `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -1432,9 +1433,9 @@ Three things to read off that table:
 
 ## Read-only views
 
-These require no authorization, and none of them extends a TTL. An extension
-bills the caller for rent across the whole extended horizon, so a "view" that
-performed one could not be used to price a read.
+These require no authorization. Most do not extend a TTL; the legacy
+`get_settlement` and settled-lease `locked_balance` reads may refresh settlement
+and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent.
 
 | View | Signature | Returns |
 | --- | --- | --- |
@@ -1451,6 +1452,7 @@ performed one could not be used to price a read.
 | `get_service` | `(env, service_id: u64) -> Result<Service, Error>` | the `Service`, else `ServiceNotFound` |
 | `services_for_provider` | `(env, provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | one bounded page of the provider's service ids, else `InvalidLimit` |
 | `get_lease` | `(env, lease_id: u64) -> Result<Lease, Error>` | the `Lease`, else `LeaseNotFound` |
+| `get_lease_bundle` | `(env, lease_id: u64) -> Result<LeaseBundle, Error>` | lease, status, remaining calls, locked balance and optional settlement; else `LeaseNotFound` |
 | `quote_lease` | `(env, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | the `locked_deposit` and `expires_at` `create_lease` would produce |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
@@ -1485,6 +1487,16 @@ performed one could not be used to price a read.
 > `next == 0` and `done == true`, not an error. This is a pure read: it extends no
 > TTL at all, neither the listed `Service` records nor the provider's own index
 > entry — see [protocol.md](protocol.md#the-provider-index).
+
+`get_lease_bundle` reads one lease and returns a `LeaseBundle` struct:
+`lease`, `status`, `remaining_calls`, `locked_balance`, and `settlement`.
+The last field is the typed `BundleSettlement` union: `None` for no proposal,
+or `Some(Settlement)` for a pending, challenged or finalized proposal.
+Pending and challenged settlements report `LeaseStatus::Settled`, exactly like
+the individual status view. The locked balance matches the existing view
+(net payout plus refund for an unfinalized settlement, excluding the separate
+fee); zero after finalization or revocation. The bundle makes no writes,
+requires no authorization, and extends neither the lease nor any related TTL.
 
 ### Paging the catalogue
 

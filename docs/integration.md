@@ -672,7 +672,7 @@ separately) so the script also runs `finalize_settlement` once
 ### Build, sign and submit an attested settlement
 
 The configured service attestor signs the exact domain-separated bytes described
-in the [contract reference](contract-reference.md#signed-message-format). This
+in the [contract reference](contract-reference.md#settle_lease_attested). This
 example uses Python's `cryptography` Ed25519 implementation. Run the signer in a
 trusted environment; never commit or print the attestor seed. Set `LEASE_ID`,
 `SERVICE_ID`, `VERIFIED_CALLS` and `VALID_UNTIL` from the lease and current ledger

@@ -63,6 +63,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_get_service_attestors().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_services_for_provider().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_lease().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_lease_bundle().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_quote_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_lease_status().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_service_stats().to_vec(),
@@ -76,6 +77,12 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
     for xdr in fns {
         entries.push(ScSpecEntry::from_xdr(xdr, Limits::none()).unwrap());
     }
+
+    // Pin the new bundle return type as well as its function signature.
+    entries.push(ScSpecEntry::from_xdr(crate::LeaseBundle::spec_xdr(), Limits::none()).unwrap());
+
+    entries
+        .push(ScSpecEntry::from_xdr(crate::BundleSettlement::spec_xdr(), Limits::none()).unwrap());
 
     // Events
     let events: Vec<Vec<u8>> = vec![
