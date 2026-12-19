@@ -263,6 +263,7 @@ Entry points involved: `settle_lease`, `challenge_settlement`,
 proposed, so changing `set_protocol_fee` later cannot alter a settlement already
 inside its challenge window.
 
+### Transferring a lease
 
 The current consumer may hand a lease to another address with
 `transfer_lease(consumer, lease_id, new_consumer)`. The transfer is an assignment
