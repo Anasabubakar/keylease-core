@@ -57,8 +57,8 @@ same effect in reverse.
   `register_service`, `set_service_active`, `create_lease`, `settle_lease` and
   `revoke_expired_lease`:
   - stored `==` code: run normally.
-  - stored `<` code: `SchemaMigrationRequired` (29).
-  - stored `>` code (a downgrade): `SchemaVersionUnsupported` (30).
+  - stored `<` code: `SchemaMigrationRequired` (38).
+  - stored `>` code (a downgrade): `SchemaVersionUnsupported` (39).
 
   This puts the registry into a **stopped** state from the upgrade transaction
   until `migrate` succeeds, without needing a separate pause flag.

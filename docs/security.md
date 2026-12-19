@@ -107,6 +107,24 @@ take more than it is owed, and it cannot prevent the consumer's refund.
     needs the current admin, `accept_admin` needs the proposed address, and a
     proposal expires after `ADMIN_TRANSFER_WINDOW_SECS` (7 days).
 
+## Emergency pause scope
+
+`pause` is deliberately narrow. While it is set, exactly four entry points
+return `ContractPaused` (**error 44**): `register_service`,
+`set_service_active`, `create_lease`, and `create_lease_for`. A lease deposit
+cannot be transferred by either creation path while paused. Every other
+exported entry point remains subject to its usual authorization and validation
+rules; the complete API-by-API coverage is in the
+[contract reference](contract-reference.md#pause-coverage-for-every-entry-point).
+
+The pause leaves the consumer exit paths available. `approve_early_cancel`,
+`finalize_settlement`, `resolve_challenge`, and `revoke_expired_lease` can still
+move escrow according to the recorded lease and settlement amounts. Settlement
+proposals, disputes, ordinary service configuration, upgrade administration,
+read-only views, and `bump_service` / `bump_lease` also remain usable. Those
+operations do not unpause the registry; only the admin's `unpause` call clears
+the flag.
+
 ## Invariants
 
 Asserted in `contracts/registry/src/test.rs`. The

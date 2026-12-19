@@ -14,6 +14,12 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
   `cancel_upgrade`, with a 24-hour on-ledger delay and a `get_pending_upgrade`
   view. The `upgrade_proposed` and `contract_upgraded` events report the Wasm
   hash and execution ledger timestamp.
+- Two-step admin transfer, emergency pause controls, capped protocol fees,
+  provider service indexing, bounded service and lease pages, transferable
+  leases, optional signed usage attestations, and consumer settlement challenges.
+- Storage schema versioning and an admin-authorized `migrate` entry point. A
+  v0.2.x registry uses legacy schema `0`; migration to schema `1` writes the
+  version stamp without rewriting service or lease records.
 - Property test for the lease TTL policy over arbitrary expiry and ledger
   timestamps, asserting monotonicity, grace-window coverage and the documented
   maximum.
@@ -35,6 +41,8 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
   propose/execute/cancel flow. Existing deployments must use the new flow after
   adopting this release.
 - `contract_upgraded` now includes `execute_after` in its event payload.
+- The complete v0.3.0 behavior and upgrade compatibility notes are in
+  [`docs/releases/v0.3.0.md`](./docs/releases/v0.3.0.md).
 
 ## [0.2.1] - 2026-10-25
 

@@ -7741,6 +7741,144 @@ fn test_paused_contract_still_releases_settlement_and_revocation_refunds() {
     );
 }
 
+#[test]
+fn test_paused_read_views_preserve_ttl_and_explicit_bumps_remain_available() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let new_admin = Address::generate(&env);
+    ctx.registry.propose_admin(&ctx.admin, &new_admin);
+    ctx.registry
+        .propose_upgrade(&ctx.admin, &BytesN::from_array(&env, &[7; 32]));
+    let pending = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    ctx.registry.settle_lease(&ctx.provider, &pending, &10);
+    let paid = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    env.ledger().set_timestamp(1_100);
+    ctx.registry.settle_lease(&ctx.provider, &paid, &1);
+    env.ledger().set_timestamp(1_100 + CHALLENGE_WINDOW_SECS);
+    ctx.registry.finalize_settlement(&paid);
+    let revoked = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let cancel = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100_000);
+    ctx.registry.request_early_cancel(&ctx.consumer, &cancel);
+    env.ledger()
+        .set_timestamp(1_100 + CHALLENGE_WINDOW_SECS + 100 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoked);
+    ctx.registry.pause(&ctx.admin);
+
+    assert!(ctx.registry.is_paused());
+    assert_eq!(ctx.registry.get_admin(), ctx.admin);
+    assert_eq!(
+        ctx.registry.get_pending_admin().unwrap().new_admin,
+        new_admin
+    );
+    assert_eq!(ctx.registry.get_token(), ctx.token.address);
+    assert_eq!(ctx.registry.get_protocol_fee(), (0, None));
+    assert!(ctx.registry.get_pending_upgrade().is_some());
+    assert_eq!(ctx.registry.service_count(), 1);
+    assert_eq!(ctx.registry.lease_count(), 4);
+    assert_eq!(ctx.registry.get_service(&service_id).provider, ctx.provider);
+    assert_eq!(
+        ctx.registry
+            .services_for_provider(&ctx.provider, &0, &10)
+            .service_ids
+            .len(),
+        1
+    );
+    assert_eq!(ctx.registry.get_lease(&pending).consumer, ctx.consumer);
+    assert_eq!(
+        ctx.registry
+            .quote_lease(&service_id, &1, &60)
+            .locked_deposit,
+        RATE
+    );
+    assert_eq!(ctx.registry.lease_status(&revoked), LeaseStatus::Revoked);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 1,
+            total_payout: RATE,
+        }
+    );
+    assert_eq!(ctx.registry.schema_version(), SCHEMA_VERSION);
+    assert_eq!(ctx.registry.code_schema_version(), SCHEMA_VERSION);
+    assert_eq!(ctx.registry.remaining_calls(&pending), 0);
+    assert_eq!(
+        ctx.registry.get_settlement(&pending).state,
+        SettlementState::Pending
+    );
+    assert_eq!(ctx.registry.locked_balance(&pending), RATE * 10);
+    assert_eq!(
+        ctx.registry.get_services(&1, &MAX_PAGE_SIZE).services.len(),
+        1
+    );
+    assert_eq!(ctx.registry.get_leases(&1, &MAX_PAGE_SIZE).leases.len(), 4);
+    assert!(!ctx.registry.version().is_empty());
+
+    let registry_id = ctx.registry_id();
+    let keys = [
+        DataKey::Service(service_id),
+        DataKey::ServiceStats(service_id),
+        DataKey::ProviderServices(ctx.provider.clone()),
+        DataKey::Lease(pending),
+        DataKey::Lease(paid),
+        DataKey::Lease(revoked),
+        DataKey::Lease(cancel),
+        DataKey::LeaseRevoked(revoked),
+        DataKey::CancelRequest(cancel),
+        DataKey::Settlement(pending),
+        DataKey::Settlement(paid),
+    ];
+    let instance_before = instance_ttl(&env, &registry_id);
+    let persistent_before: std::vec::Vec<_> = keys
+        .iter()
+        .map(|key| persistent_ttl(&env, &registry_id, key))
+        .collect();
+    // Repeat the read surface as a single paused read-only batch, then prove
+    // none of the instance or persistent entries was extended.
+    ctx.registry.get_admin();
+    ctx.registry.get_pending_admin();
+    ctx.registry.get_token();
+    ctx.registry.get_protocol_fee();
+    ctx.registry.get_pending_upgrade();
+    ctx.registry.version();
+    ctx.registry.service_count();
+    ctx.registry.lease_count();
+    ctx.registry.get_service(&service_id);
+    ctx.registry.services_for_provider(&ctx.provider, &0, &10);
+    ctx.registry.get_lease(&pending);
+    ctx.registry.quote_lease(&service_id, &1, &60);
+    ctx.registry.lease_status(&revoked);
+    ctx.registry.service_stats(&service_id);
+    ctx.registry.schema_version();
+    ctx.registry.code_schema_version();
+    ctx.registry.remaining_calls(&pending);
+    ctx.registry.get_settlement(&pending);
+    ctx.registry.is_paused();
+    ctx.registry.locked_balance(&pending);
+    ctx.registry.get_services(&1, &MAX_PAGE_SIZE);
+    ctx.registry.get_leases(&1, &MAX_PAGE_SIZE);
+    assert_eq!(instance_ttl(&env, &registry_id), instance_before);
+    for (key, before) in keys.iter().zip(persistent_before) {
+        assert_eq!(persistent_ttl(&env, &registry_id, key), before, "{key:?}");
+    }
+
+    // Explicit rent maintenance is intentionally callable during an incident;
+    // its ordinary lease-state checks still apply.
+    ctx.registry.bump_service(&service_id);
+    ctx.registry.bump_lease(&cancel);
+    assert!(ctx.registry.is_paused());
+}
+
 // ---------------------------------------------------------------------------
 // Property / model test: service_stats == sum of finalized settlements (#318)
 // ---------------------------------------------------------------------------
@@ -8167,6 +8305,87 @@ fn test_service_stats_model_regression_mixed_lifecycle() {
             settled_calls: 5,
             total_payout: RATE * 5 * 5,
         }
+    );
+}
+
+#[test]
+fn test_service_stats_change_only_when_settlement_is_finalized_or_upheld() {
+    let env = Env::default();
+    let mut now = 1_000;
+    env.ledger().set_timestamp(now);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let initial_consumer = ctx.token.balance(&ctx.consumer);
+
+    // A proposal and its challenge lifecycle must not count as paid revenue.
+    let finalized = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &finalized, &4);
+    let empty = ServiceStats {
+        settled_leases: 0,
+        settled_calls: 0,
+        total_payout: 0,
+    };
+    assert_eq!(ctx.registry.service_stats(&service_id), empty);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &finalized, &evidence_hash(&env));
+    assert_eq!(ctx.registry.service_stats(&service_id), empty);
+    ctx.registry.cancel_challenge(&ctx.consumer, &finalized);
+    assert_eq!(ctx.registry.service_stats(&service_id), empty);
+    let consumer_after_create = ctx.token.balance(&ctx.consumer);
+    now += CHALLENGE_WINDOW_SECS;
+    env.ledger().set_timestamp(now);
+    ctx.registry.finalize_settlement(&finalized);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        }
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_after_create + RATE * 6
+    );
+    assert_eq!(initial_consumer - consumer_after_create, RATE * 10);
+
+    // An upheld challenge increments the settled lease count once, but pays
+    // zero calls and zero tokens to the provider.
+    let upheld = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &500);
+    now += 500;
+    env.ledger().set_timestamp(now);
+    ctx.registry.settle_lease(&ctx.provider, &upheld, &3);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 1,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        }
+    );
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &upheld, &evidence_hash(&env));
+    assert_eq!(ctx.registry.service_stats(&service_id).settled_leases, 1);
+    ctx.registry.resolve_challenge(&ctx.admin, &upheld, &true);
+    assert_eq!(
+        ctx.registry.service_stats(&service_id),
+        ServiceStats {
+            settled_leases: 2,
+            settled_calls: 4,
+            total_payout: RATE * 4,
+        }
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 4);
+    assert_eq!(
+        ctx.token.balance(&ctx.consumer),
+        consumer_after_create + RATE * 6
     );
 }
 
