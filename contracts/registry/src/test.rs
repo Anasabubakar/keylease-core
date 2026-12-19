@@ -108,6 +108,7 @@ enum HostileTokenKey {
     Target,
     Armed,
     Blocked,
+    ReentryError,
     FeeBps,
     Balance(Address),
 }
@@ -152,6 +153,9 @@ impl HostileToken {
         env.storage()
             .instance()
             .set(&HostileTokenKey::Blocked, &false);
+        env.storage()
+            .instance()
+            .remove(&HostileTokenKey::ReentryError);
     }
 
     pub fn mint(env: Env, to: Address, amount: i128) {
@@ -207,9 +211,15 @@ impl HostileToken {
                 ReentryTarget::FinalizeSettlement(lease_id) => {
                     client.try_finalize_settlement(&lease_id).is_err()
                 }
-                ReentryTarget::RevokeExpiredLease(consumer, lease_id) => client
-                    .try_revoke_expired_lease(&consumer, &lease_id)
-                    .is_err(),
+                ReentryTarget::RevokeExpiredLease(consumer, lease_id) => {
+                    let result = client.try_revoke_expired_lease(&consumer, &lease_id);
+                    if let Err(Ok(err)) = &result {
+                        env.storage()
+                            .instance()
+                            .set(&HostileTokenKey::ReentryError, &(*err as u32));
+                    }
+                    result.is_err()
+                }
                 ReentryTarget::ApproveEarlyCancellation(provider, lease_id, verified_calls) => {
                     client
                         .try_approve_early_cancel(&provider, &lease_id, &verified_calls)
@@ -222,6 +232,13 @@ impl HostileToken {
         }
 
         move_hostile_balance(&env, &from, &to, amount)
+    }
+
+    /// The contract error code the last armed re-entrant call returned, if it
+    /// was rejected by the registry itself rather than by the host. Recorded
+    /// for `ReentryTarget::RevokeExpiredLease`.
+    pub fn reentry_error(env: Env) -> Option<u32> {
+        env.storage().instance().get(&HostileTokenKey::ReentryError)
     }
 
     /// Returns `true` if the last armed re-entrant call was rejected.
@@ -9818,4 +9835,256 @@ fn test_differential_quote_lease_matches_create_lease_over_randomized_inputs() {
             Err(Ok(Error::TokenNotSet))
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Revocation re-entrancy and single-attestor settlement (#250-#253)
+// ---------------------------------------------------------------------------
+
+/// #250. A hostile token calls back into `revoke_expired_lease` while the
+/// refund is being transferred.
+///
+/// Soroban forbids a contract from being re-entered while it is on the call
+/// stack, so the host rejects the callback before the registry runs: the
+/// token observes a host error, not a registry error code. The registry's own
+/// guard is the checks-effects-interactions order (lease marked settled and
+/// revoked before the transfer), which this test shows by the lease ending
+/// `Revoked` with one refund, and by a later direct revoke returning
+/// `LeaseAlreadySettled`.
+#[test]
+fn test_reentrant_revoke_is_rejected_and_refunds_exactly_once() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_hostile(&env);
+    let registry_before = ctx.token.balance(&ctx.registry_id());
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let deposit = RATE * 10;
+    assert_eq!(
+        ctx.token.balance(&ctx.registry_id()),
+        registry_before + deposit
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - deposit);
+
+    ctx.token.arm_reentry(
+        &ctx.registry_id(),
+        &ReentryTarget::RevokeExpiredLease(ctx.consumer.clone(), lease_id),
+    );
+    env.ledger().set_timestamp(4_600 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &lease_id);
+
+    // The callback was rejected, by the host rather than by registry code.
+    assert!(ctx.token.blocked());
+    assert_eq!(ctx.token.reentry_error(), None);
+
+    // Exactly one refund; the escrow is back to its value before the lease.
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), registry_before);
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Revoked);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+
+    // The state committed before the transfer is what a second revoke hits.
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &lease_id),
+        Err(Ok(Error::LeaseAlreadySettled))
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING);
+}
+
+/// An attestation over its own fields, signed with `seed`.
+fn signed_attestation(
+    env: &Env,
+    seed: &[u8; 32],
+    lease_id: u64,
+    service_id: u64,
+    verified_calls: u32,
+    valid_until: u64,
+) -> UsageAttestation {
+    let sig = sign_usage_for_seed(env, seed, lease_id, service_id, verified_calls, valid_until);
+    UsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls,
+        valid_until,
+        signature: sig.signature,
+    }
+}
+
+fn attestor_key(env: &Env, seed: &[u8; 32]) -> Option<BytesN<32>> {
+    Some(BytesN::from_array(
+        env,
+        &test_ed25519::pubkey_from_seed(seed),
+    ))
+}
+
+const ATTESTOR_A: [u8; 32] = [11u8; 32];
+const ATTESTOR_B: [u8; 32] = [22u8; 32];
+
+/// A lease on a service whose attestor is `seed`, past expiry so it can be
+/// settled. Returns `(ctx, service_id, lease_id)`.
+fn attested_lease<'a>(env: &'a Env, seed: &[u8; 32]) -> (Ctx<'a>, u64, u64) {
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(env);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(env, seed));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    (ctx, service_id, lease_id)
+}
+
+/// Snapshot of everything a rejected settlement must leave unchanged.
+fn settle_state(ctx: &Ctx, lease_id: u64) -> (Lease, LeaseStatus, i128, i128, i128) {
+    (
+        ctx.registry.get_lease(&lease_id),
+        ctx.registry.lease_status(&lease_id),
+        ctx.token.balance(&ctx.registry_id()),
+        ctx.token.balance(&ctx.provider),
+        ctx.token.balance(&ctx.consumer),
+    )
+}
+
+/// #251. Each of `lease_id`, `service_id` and `verified_calls` is checked
+/// against the call independently. Every mismatched attestation is validly
+/// signed by the configured attestor over its own fields, so the mismatch is
+/// the only reason it can fail.
+#[test]
+fn test_attestation_mismatch_table() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_lease(&env, &ATTESTOR_A);
+    let valid_until = env.ledger().timestamp() + 100;
+    let calls = 7u32;
+
+    let cases: [(&str, u64, u64, u32); 3] = [
+        ("lease_id", lease_id + 1, service_id, calls),
+        ("service_id", lease_id, service_id + 1, calls),
+        ("verified_calls", lease_id, service_id, calls - 1),
+    ];
+    for (field, att_lease, att_service, att_calls) in cases {
+        let before = settle_state(&ctx, lease_id);
+        let attestation = signed_attestation(
+            &env,
+            &ATTESTOR_A,
+            att_lease,
+            att_service,
+            att_calls,
+            valid_until,
+        );
+        assert_eq!(
+            ctx.registry
+                .try_settle_lease_attested(&ctx.provider, &lease_id, &calls, &attestation),
+            Err(Ok(Error::AttestationMismatch)),
+            "mismatched {field} must be rejected"
+        );
+        assert_eq!(
+            settle_state(&ctx, lease_id),
+            before,
+            "{field}: state changed"
+        );
+        assert!(
+            env.events().all().events().is_empty(),
+            "{field}: event emitted"
+        );
+    }
+
+    // Right fields, but signed by a key that is not the service's attestor:
+    // the host signature check aborts the call before any write.
+    let before = settle_state(&ctx, lease_id);
+    let wrong_key = signed_attestation(&env, &ATTESTOR_B, lease_id, service_id, calls, valid_until);
+    assert!(ctx
+        .registry
+        .try_settle_lease_attested(&ctx.provider, &lease_id, &calls, &wrong_key)
+        .is_err());
+    assert_eq!(settle_state(&ctx, lease_id), before);
+
+    // Control: every field matches and the attestor signed it.
+    let valid = signed_attestation(&env, &ATTESTOR_A, lease_id, service_id, calls, valid_until);
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &calls, &valid);
+    assert_eq!(ctx.registry.get_lease(&lease_id).used_calls, calls);
+    assert_eq!(ctx.registry.lease_status(&lease_id), LeaseStatus::Settled);
+}
+
+/// #252. `valid_until` is inclusive: accepted when it equals the ledger
+/// timestamp, `AttestationStale` one second earlier.
+#[test]
+fn test_attestation_valid_until_boundary() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_lease(&env, &ATTESTOR_A);
+    let now = env.ledger().timestamp();
+
+    let stale = signed_attestation(&env, &ATTESTOR_A, lease_id, service_id, 4, now - 1);
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &4, &stale),
+        Err(Ok(Error::AttestationStale))
+    );
+    assert!(env.events().all().events().is_empty());
+    // Still expired and unsettled, so still settleable.
+    assert_eq!(settle_state(&ctx, lease_id), before);
+    assert_eq!(before.1, LeaseStatus::Expired);
+    assert!(!before.0.settled);
+
+    let at_boundary = signed_attestation(&env, &ATTESTOR_A, lease_id, service_id, 4, now);
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &4, &at_boundary);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+    assert_eq!(ctx.registry.get_lease(&lease_id).used_calls, 4);
+}
+
+/// #253. Rotating a service from attestor A to B makes A's signatures
+/// unusable, B's usable, and clearing the attestor re-enables plain
+/// `settle_lease`.
+#[test]
+fn test_attestor_rotation_invalidates_previous_attestor() {
+    let env = Env::default();
+    let (ctx, service_id, first) = attested_lease(&env, &ATTESTOR_A);
+    let now = env.ledger().timestamp();
+    let valid_until = now + 100;
+
+    // Lease 1 settles with A.
+    let a1 = signed_attestation(&env, &ATTESTOR_A, first, service_id, 5, valid_until);
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &first, &5, &a1);
+    assert!(ctx.registry.get_lease(&first).settled);
+
+    // Lease 2: rotate to B. A's attestation for it no longer verifies.
+    let second = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &60);
+    env.ledger().set_timestamp(now + 60);
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &attestor_key(&env, &ATTESTOR_B));
+    let a2 = signed_attestation(&env, &ATTESTOR_A, second, service_id, 6, valid_until);
+    let before = settle_state(&ctx, second);
+    assert!(ctx
+        .registry
+        .try_settle_lease_attested(&ctx.provider, &second, &6, &a2)
+        .is_err());
+    assert_eq!(settle_state(&ctx, second), before);
+
+    let b2 = signed_attestation(&env, &ATTESTOR_B, second, service_id, 6, valid_until);
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &second, &6, &b2);
+    assert!(ctx.registry.get_lease(&second).settled);
+
+    // Lease 3: with an attestor set, plain settle is refused; clearing it
+    // makes plain settle work again.
+    let third = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &60);
+    env.ledger().set_timestamp(now + 120);
+    assert_eq!(
+        ctx.registry.try_settle_lease(&ctx.provider, &third, &3),
+        Err(Ok(Error::AttestationRequired))
+    );
+    ctx.registry
+        .set_service_attestor(&ctx.provider, &service_id, &None);
+    ctx.registry.settle_lease(&ctx.provider, &third, &3);
+    assert!(ctx.registry.get_lease(&third).settled);
+    assert_eq!(ctx.registry.get_lease(&third).used_calls, 3);
 }
