@@ -23,9 +23,15 @@ setup() {
 }
 
 @test "--check passes on the repository contract reference" {
+  # Derive expected counts independently from the checked-in ABI so adding
+  # an export does not require changing this test's expected summary.
+  local expected_counts
+  expected_counts=$(jq -er '
+    "\([.[] | select(has("function_v0"))] | length) functions, \([.[] | select(has("event_v0"))] | length) events, \([.[] | .udt_error_enum_v0? // empty | .cases[]] | length) errors"
+  ' "$SNAPSHOT")
   run "$SCRIPT" --check
   [ "$status" -eq 0 ]
-  [[ "$output" == *"58 functions, 25 events, 53 errors"* ]]
+  [[ "$output" == *"$expected_counts"* ]]
 }
 
 @test "--check fails with missing list and diff when marked blocks drift" {

@@ -135,9 +135,10 @@ keylease-core/
 | `revoke_expired_lease(consumer, lease_id)` | `consumer` | Reclaim the full deposit 24h after expiry. Emits `lease_revoked`. |
 | `bump_service(service_id)` | — | Extend a service entry's TTL to its standard horizon. Permissionless; the caller pays the rent. |
 | `bump_lease(lease_id)` | — | Extend a live lease entry using the lease TTL policy. Permissionless; rejects a settled lease. |
-| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_pending_upgrade()`, `get_service(id)`, `get_service_attestor(id)`, `get_service_attestors(id)`, `get_lease(id)`, `get_settlement(id)`, `is_paused()`, `version()` | — | Read-only views. Never extend a TTL. |
+| `get_admin()`, `get_pending_admin()`, `get_token()`, `get_protocol_fee()`, `get_pending_upgrade()`, `get_service(id)`, `get_service_attestor(id)`, `get_service_attestors(id)`, `get_lease(id)`, `get_settlement(id)`, `is_paused()`, `version()` | — | Read-only views; `get_settlement` may refresh settlement and fee TTLs. |
 | `services_for_provider(provider, after, limit) -> ProviderServicePage` | — | One bounded page of a provider's service ids; page with `next` until `done`. Never extends a TTL. |
-| `lease_status(id)`, `remaining_calls(id)`, `locked_balance(id)` | — | Derived lifecycle queries. Never extend a TTL. |
+| `lease_status(id)`, `remaining_calls(id)`, `locked_balance(id)` | — | Derived lifecycle queries; settled-lease balance reads may refresh settlement TTLs. |
+| `get_lease_bundle(id)` | — | Single read of the lease, status, remaining calls, locked balance and optional settlement. Never extends a TTL. |
 | `service_stats(service_id)` | — | Cumulative settled leases, calls and payout for one service. Never extend a TTL. |
 | `service_count()`, `lease_count()` | — | Monotonic counters. |
 | `get_services(start, limit)`, `get_leases(start, limit)` | — | Bounded pages over the id space, oldest id first, `done` as the end marker. `limit` ≤ `MAX_PAGE_SIZE`. Never extend a TTL. |

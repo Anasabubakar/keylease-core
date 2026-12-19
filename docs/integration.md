@@ -147,6 +147,131 @@ asserting the lease ends settled and your ledger holds one payout for it.
 
 [sep10]: https://developers.stellar.org/docs/learn/encyclopedia/security/authentication
 
+## Soroban RPC read cookbook
+
+The views above are plain Soroban contract calls, so any Soroban RPC client can
+simulate them without a signing key. The examples below use `get_lease`,
+`get_service`, `get_settlement` and the `ServiceAttestor(u64)` storage key; the
+same shape applies to every other read view.
+
+All responses are trimmed to the fields a provider actually branches on. Ledger
+time comes from the `latestLedger` / `ledgerCloseTime` of the response, never from
+the host clock.
+
+### `get_lease`
+
+Request:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "simulateTransaction",
+  "params": {
+    "transaction": "<base64-encoded simulation tx calling get_lease(lease_id=1)>"
+  }
+}
+```
+
+Trimmed response:
+
+```json
+{
+  "result": {
+    "retval": {
+      "lease_id": "1",
+      "service_id": "1",
+      "consumer": "G...",
+      "allocated_calls": 500,
+      "used_calls": 320,
+      "created_at": "1735689600",
+      "expires_at": "1735693200",
+      "locked_deposit": "500000000",
+      "settled": false
+    }
+  },
+  "latestLedger": 5819120,
+  "latestLedgerCloseTime": "1735693190"
+}
+```
+
+Decision: admit only if `settled == false`, `latestLedgerCloseTime < expires_at`,
+and `used_calls < allocated_calls` (or your local counter agrees). Compare
+`expires_at` against the ledger close time in the response, not the wall clock.
+
+### `get_service`
+
+```json
+{
+  "result": {
+    "retval": {
+      "service_id": "1",
+      "provider": "G...",
+      "rate_per_call": "1000000",
+      "is_active": true,
+      "endpoint_hash": "0707...0707"
+    }
+  }
+}
+```
+
+Reject the lease unless `lease.service_id == service.service_id` and
+`service.is_active == true`. A service that was deactivated after the lease was
+created still settles, but must not admit new traffic.
+
+### `get_settlement`
+
+```json
+{
+  "result": {
+    "retval": {
+      "lease_id": "1",
+      "verified_calls": 320,
+      "payout": "288000000",
+      "refund": "180000000",
+      "protocol_fee": "32000000",
+      "challengeable_until": "1735776000",
+      "state": "Pending"
+    }
+  }
+}
+```
+
+`state` is one of `Pending`, `Challenged` or `Finalized`. While it is `Pending`
+or `Challenged`, the payout is still locked; only `Finalized` means funds left
+escrow. `get_settlement` extends the settlement and fee entries it reads, so
+repeated polling keeps a long-pending proposal alive.
+
+### Attestor view (storage key)
+
+There is no dedicated view for an attestor. Read the `ServiceAttestor(u64)`
+contract-data entry directly:
+
+```json
+{
+  "result": {
+    "value": "<32-byte ed25519 public key or absent>"
+  }
+}
+```
+
+An absent entry means the service has not opted into attestation and
+`settle_lease` is the correct entry point. A present entry means settlements must
+use `settle_lease_attested` with a signature from the matching key.
+
+### Missing entries and RPC failures
+
+- A missing lease, service or settlement returns the corresponding `*NotFound`
+  error from the simulation. Treat any `*NotFound` as a hard reject (403), never
+  as "allow and retry".
+- An RPC timeout, transport error or simulation failure is a **503**. Fail
+closed: never serve, settle or finalize on an unverified lease.
+- Cache reads for only a few seconds and re-read before `expires_at`; a stale
+  cache is how a settled or expired lease keeps being served.
+- Because reads never extend a TTL except `get_settlement`, a provider that only
+  reads a lease is not keeping it alive; bump it with `bump_lease` if the
+  projection must outlive the write horizon.
+
 ## Reading a lease
 
 With the Stellar CLI:
@@ -672,7 +797,7 @@ separately) so the script also runs `finalize_settlement` once
 ### Build, sign and submit an attested settlement
 
 The configured service attestor signs the exact domain-separated bytes described
-in the [contract reference](contract-reference.md#signed-message-format). This
+in the [contract reference](contract-reference.md#settle_lease_attested). This
 example uses Python's `cryptography` Ed25519 implementation. Run the signer in a
 trusted environment; never commit or print the attestor seed. Set `LEASE_ID`,
 `SERVICE_ID`, `VERIFIED_CALLS` and `VALID_UNTIL` from the lease and current ledger
