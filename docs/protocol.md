@@ -194,7 +194,75 @@ The lease is marked settled at proposal time, so the consumer cannot revoke whil
 a proposal is pending. The challenge window, not the revoke path, is the
 consumer's remedy from that point.
 
-### Transferring a lease
+### Challenged settlement with a protocol fee (worked example)
+
+The numbers below reuse the worked example in
+[Worked economics](#worked-economics): a 500-call lease at
+`rate_per_call = 1_000_000` (0.1 XLM per call) locks `500_000_000` stroops
+(50 XLM). The admin has configured a protocol fee of `1_000` bps (10%) with a
+recipient `R`, and the provider reports `320` verified calls after one hour.
+
+**Proposal (`settle_lease`)** — no funds move; the split is recorded as
+`Settlement.state = Pending` with `challengeable_until = now + 86_400`:
+
+| Field | Value (stroops) | Value (XLM) |
+| --- | --- | --- |
+| `locked_deposit` | 500_000_000 | 50.0 |
+| `payout` (provider gross) | 320_000_000 | 32.0 |
+| `protocol_fee` | 32_000_000 | 3.2 |
+| provider net | 288_000_000 | 28.8 |
+| `refund` (consumer) | 180_000_000 | 18.0 |
+
+`payout + refund == locked_deposit` (320_000_000 + 180_000_000 = 500_000_000).
+The fee is withheld from the provider's side only; it is never charged on the
+unused consumer refund.
+
+**Outcome 1 — no challenge, window closes, then `finalize_settlement`** (anyone
+may call it once `now >= challengeable_until`):
+
+| Recipient | Amount (stroops) | Amount (XLM) |
+| --- | --- | --- |
+| provider | 288_000_000 | 28.8 |
+| fee recipient `R` | 32_000_000 | 3.2 |
+| consumer | 180_000_000 | 18.0 |
+| total | 500_000_000 | 50.0 |
+
+**Outcome 2 — consumer challenges and the admin upholds it**
+(`challenge_settlement`, then `resolve_challenge(admin, lease_id, upheld = true)`):
+the entire deposit returns to the consumer, including the withheld fee. The
+provider and the fee recipient receive nothing:
+
+| Recipient | Amount (stroops) | Amount (XLM) |
+| --- | --- | --- |
+| provider | 0 | 0.0 |
+| fee recipient `R` | 0 | 0.0 |
+| consumer | 500_000_000 | 50.0 |
+| total | 500_000_000 | 50.0 |
+
+**Outcome 3 — consumer challenges and the admin rejects it**
+(`resolve_challenge(admin, lease_id, upheld = false)`): the original proposal is
+released unchanged:
+
+| Recipient | Amount (stroops) | Amount (XLM) |
+| --- | --- | --- |
+| provider | 288_000_000 | 28.8 |
+| fee recipient `R` | 32_000_000 | 3.2 |
+| consumer | 180_000_000 | 18.0 |
+| total | 500_000_000 | 50.0 |
+
+The consumer may also `cancel_challenge` before resolution, which returns the
+settlement to `Pending` with the original `challengeable_until` unchanged; the
+payout stays locked either way until the window closes or the admin resolves.
+
+Entry points involved: `settle_lease`, `challenge_settlement`,
+`cancel_challenge`, `resolve_challenge`, `finalize_settlement`. Relevant errors:
+`LeaseAlreadySettled` (7), `LeaseNotSettleable` (8), `ChallengeWindowClosed`
+(30), `SettlementChallenged` (31), `NoActiveChallenge` (32),
+`ChallengeWindowStillOpen` (33), `InvalidEvidence` (34),
+`SettlementFinalized` (29). The fee is read and locked when the settlement is
+proposed, so changing `set_protocol_fee` later cannot alter a settlement already
+inside its challenge window.
+
 
 The current consumer may hand a lease to another address with
 `transfer_lease(consumer, lease_id, new_consumer)`. The transfer is an assignment
