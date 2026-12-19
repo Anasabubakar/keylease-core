@@ -391,6 +391,59 @@ Rules for upgrades:
 - Bump the workspace version so `version()` and `contractmeta!` change.
 - Settle or revoke in-flight leases before changing token semantics.
 
+## Storage schema migration playbook
+
+Use this when a change alters a `DataKey` variant, a stored struct's fields, or
+the meaning of a stored value. Purely additive changes that old entries already
+satisfy (a new key that defaults when absent) do not need a bump.
+
+1. **Bump the version.** Raise `SCHEMA_VERSION` in
+   `contracts/registry/src/storage.rs` and the `storageSchemaVersion` metadata in
+   `contracts/registry/src/lib.rs` in the same PR (a test fails if they diverge),
+   and add a row to the version table in the `SCHEMA_VERSION` docs.
+2. **Add the migration step.** Add the `N-1 => ...` arm to
+   `storage::migrate_step`. The arm must be **bounded**: it may rewrite instance
+   storage, but it must never iterate over services or leases. Persistent entries
+   are migrated lazily, by an accessor that reads both the old and the new shape
+   and writes the new one on the next save (see `get_lease`'s `LegacyLease`
+   fallback for the pattern).
+3. **Preserve legacy decoding.** Append fields to `#[contracttype]` structs; never
+   reorder, rename or remove one. If a field is added, the accessor must tolerate
+   its absence in entries written before the upgrade, as `get_lease` does for
+   `created_at`.
+4. **Add upgrade fixture tests.** Seed state in the old shape, assert the
+   registry is stopped with `SchemaMigrationRequired` (38), run `migrate`, and
+   assert the old data reads back correctly and the registry runs again. Also add
+   a downgrade test asserting `SchemaVersionUnsupported` (39).
+5. **Document it.** Add a design note under `docs/design/` and a release note
+   stating that the upgrade stops the registry until `migrate` runs.
+
+### Exact on-chain sequence
+
+1. `propose_upgrade --admin $ADMIN --new_wasm_hash <hash>` (starts the 24 h delay).
+2. Wait until `ledger.timestamp() >= execute_after` (read it with
+   `get_pending_upgrade`).
+3. `execute_upgrade --admin $ADMIN` (installs the new Wasm; registry stops).
+4. `migrate --admin $ADMIN` in the very next transaction (runs every step from
+   the stored version to the code version atomically, stamps the new version,
+   emits `schema_migrated`).
+5. Verify `schema_version() == code_schema_version()` and that pre-upgrade leases
+   and services read back unchanged, then resume traffic.
+
+### Rollback behaviour
+
+- If `migrate` fails, nothing is written and the registry stays stopped. Reinstall
+  the previous Wasm hash with `propose_upgrade` / `execute_upgrade`; the stored
+  data is still in the old schema. The 24 h time lock still applies.
+- After a successful migration, rolling back to the old Wasm leaves the registry
+  stopped with `SchemaVersionUnsupported` (39): the old code cannot read the new
+  data and must not write over it.
+- A downgrade is never migrated; `migrate` refuses when the stored schema is newer
+  than the running Wasm.
+
+See [Deployment — Storage schema migrations](deployment.md#storage-schema-migrations)
+and [Contract reference — Schema gate](contract-reference.md#schema-gate).
+
 ## Reading contract state and events
 
 Clients should prefer the read views and the event stream over raw storage:

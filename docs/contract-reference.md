@@ -91,6 +91,23 @@ therefore part of the deployment's pricing decision, not just its plumbing.
 
 ---
 
+## Challenged settlement with a protocol fee (worked example)
+
+A 500-call lease at `rate_per_call = 1_000_000` locks `500_000_000` stroops.
+With a 10% protocol fee configured, a proposal for 320 verified calls splits as
+`payout = 320_000_000`, `protocol_fee = 32_000_000`, `provider net = 288_000_000`,
+`refund = 180_000_000`. `payout + refund == locked_deposit` at proposal time.
+
+- No challenge: `finalize_settlement` releases 288_000_000 to the provider,
+  32_000_000 to the fee recipient and 180_000_000 to the consumer.
+- Challenge upheld (`resolve_challenge(..., upheld = true)`): the consumer receives
+  the full 500_000_000; the provider and fee recipient receive 0.
+- Challenge rejected (`resolve_challenge(..., upheld = false)`): the original
+  proposal is released unchanged.
+
+See [protocol.md — Challenged settlement with a protocol fee](protocol.md#challenged-settlement-with-a-protocol-fee-worked-example)
+for the full tables and error codes.
+
 ## Constants
 
 Eleven values decide how much money a lease may lock, how much a service may
@@ -614,6 +631,15 @@ Every state-changing entry point other than the ones listed below — `set_token
 the code) or `SchemaVersionUnsupported` (data newer than the code). `init`,
 `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`,
 `bump_service`, `bump_lease` and every view are not gated.
+
+### Storage schema migrations
+
+See [Deployment — Storage schema migrations](deployment.md#storage-schema-migrations)
+and the [Developer guide migration playbook](developer-guide.md#storage-schema-migration-playbook).
+A migration bumps `SCHEMA_VERSION`, adds a bounded `migrate_step` arm, preserves
+legacy decoding, and is executed as propose → wait 24 h → execute → migrate →
+verify `schema_version`. A downgrade leaves the registry stopped with
+`SchemaVersionUnsupported` (39).
 
 ### `propose_admin`
 
@@ -1463,6 +1489,37 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `service_stats` | `(env, service_id: u64) -> Result<ServiceStats, Error>` | cumulative settled leases / calls / payout, else `ServiceNotFound` |
 | `get_services` | `(env, start: u64, limit: u32) -> Result<ServicePage, Error>` | up to `limit` services, ascending from `start` |
 | `get_leases` | `(env, start: u64, limit: u32) -> Result<LeasePage, Error>` | up to `limit` leases, ascending from `start` |
+
+### Read-only views and storage TTL
+
+| View | Keys read | Extends TTL? |
+| --- | --- | --- |
+| `get_admin` | `Admin` (instance) | no |
+| `get_pending_admin` | `PendingAdmin` (instance) | no |
+| `get_token` | `Token` (instance) | no |
+| `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
+| `version` | contract metadata only | no |
+| `schema_version` | `SchemaVersion` (instance) | no |
+| `code_schema_version` | none (compiled constant) | no |
+| `service_count` | `ServiceCount` (instance) | no |
+| `lease_count` | `LeaseCount` (instance) | no |
+| `get_service` | `Service(u64)` (persistent) | no |
+| `services_for_provider` | `ProviderServices(Address)` plus each `Service(u64)` it lists | no |
+| `get_services` | `Service(u64)` entries in range | no |
+| `get_lease` | `Lease(u64)` (persistent) | no |
+| `get_leases` | `Lease(u64)` entries in range | no |
+| `quote_lease` | `Service(u64)`, `Token` | no |
+| `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
+| `remaining_calls` | `Lease(u64)` | no |
+| `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
+| `get_settlement` | `Settlement(u64)`, `SettlementFee(u64)` | **yes** (settlement and fee entries) |
+| `is_paused` | `Paused` (instance) | no |
+| `service_stats` | `ServiceStats(u64)` (persistent) | no |
+
+`bump_service` and `bump_lease` are the only entry points that extend a TTL on
+purpose; every other write extends only the entries it rewrites. `bump_lease`
+rejects a settled lease with `LeaseAlreadySettled` (7).
 
 > `remaining_calls` returns `0` as soon as the lease expires, even if calls were
 > never consumed. A caller that wants the raw allotment should read
