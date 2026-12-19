@@ -1254,6 +1254,31 @@
   },
   {
     "function_v0": {
+      "doc": "Fetch a lease and its derived admission state in a single read.\\n\\nReturns the same values as the individual views, including an optional\\nsettlement. Unlike the individual settlement lookup, this never extends\\nany TTL. An unknown lease returns `LeaseNotFound`.",
+      "name": "get_lease_bundle",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "LeaseBundle"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Predict what [`KeyLeaseRegistry::create_lease`] would lock, without auth or a transfer.\\n\\nConsumers and SDKs used to re-derive the deposit and the expiry off-chain,\\nwhere any change to contract semantics turns into silent drift. This view\\nruns the same validation, in the same order, as `create_lease`, so every\\nerror it returns is the error `create_lease` would return for the same\\narguments \\xe2\\x80\\x94 with the single exception of a balance the registry never\\nreads: a quote says nothing about whether `consumer` can actually pay.\\n\\n`expires_at` is derived from the current ledger time, so a quote goes\\nstale as soon as the ledger advances.",
       "name": "quote_lease",
       "inputs": [
@@ -1469,6 +1494,80 @@
               }
             },
             "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "A read-only snapshot of a lease and its derived admission state.",
+      "lib": "",
+      "name": "LeaseBundle",
+      "fields": [
+        {
+          "doc": "The stored lease (including its original allotment).",
+          "name": "lease",
+          "type_": {
+            "udt": {
+              "name": "Lease"
+            }
+          }
+        },
+        {
+          "doc": "Escrow balance as reported by the individual locked-balance view.",
+          "name": "locked_balance",
+          "type_": "i128"
+        },
+        {
+          "doc": "Calls still available, as returned by the individual view.",
+          "name": "remaining_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "Proposed settlement, including its challenge/finalization state, if any.",
+          "name": "settlement",
+          "type_": {
+            "udt": {
+              "name": "BundleSettlement"
+            }
+          }
+        },
+        {
+          "doc": "Lifecycle status at the current ledger timestamp.",
+          "name": "status",
+          "type_": {
+            "udt": {
+              "name": "LeaseStatus"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "udt_union_v0": {
+      "doc": "Optional settlement in a lease bundle, represented as a typed union.",
+      "lib": "",
+      "name": "BundleSettlement",
+      "cases": [
+        {
+          "void_v0": {
+            "doc": "No settlement record exists.",
+            "name": "None"
+          }
+        },
+        {
+          "tuple_v0": {
+            "doc": "The stored settlement for the lease.",
+            "name": "Some",
+            "type_": [
+              {
+                "udt": {
+                  "name": "Settlement"
+                }
+              }
+            ]
           }
         }
       ]
