@@ -120,9 +120,10 @@ pub use crate::events::{
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
-    AttestorSet, AttestorSignature, CancelRequest, Lease, LeasePage, LeaseQuote, LeaseStatus,
-    PendingAdminTransfer, PendingUpgrade, ProviderServicePage, Service, ServicePage, ServiceStats,
-    Settlement, SettlementFee, SettlementState, ThresholdUsageAttestation, UsageAttestation,
+    AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, Lease, LeaseBundle, LeasePage,
+    LeaseQuote, LeaseStatus, PendingAdminTransfer, PendingUpgrade, ProviderServicePage, Service,
+    ServicePage, ServiceStats, Settlement, SettlementFee, SettlementState,
+    ThresholdUsageAttestation, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -1840,6 +1841,28 @@ impl KeyLeaseRegistry {
         storage::get_lease(&env, lease_id)
     }
 
+    /// Fetch a lease and its derived admission state in a single read.
+    ///
+    /// Returns the same values as the individual views, including an optional
+    /// settlement. Unlike the individual settlement lookup, this never extends
+    /// any TTL. An unknown lease returns `LeaseNotFound`.
+    pub fn get_lease_bundle(env: Env, lease_id: u64) -> Result<LeaseBundle, Error> {
+        let lease = storage::get_lease(&env, lease_id)?;
+        let now = env.ledger().timestamp();
+        let revoked = storage::is_lease_revoked(&env, &lease);
+        let status = LeaseStatus::of(&lease, now, revoked);
+        let remaining_calls = remaining_calls_for(&lease, now);
+        let settlement = storage::peek_settlement(&env, lease_id);
+        let locked_balance = locked_balance_for(&lease, settlement.as_ref())?;
+        Ok(LeaseBundle {
+            lease,
+            status,
+            remaining_calls,
+            locked_balance,
+            settlement: settlement.map_or(BundleSettlement::None, BundleSettlement::Some),
+        })
+    }
+
     /// Predict what [`KeyLeaseRegistry::create_lease`] would lock, without auth or a transfer.
     ///
     /// Consumers and SDKs used to re-derive the deposit and the expiry off-chain,
@@ -1957,11 +1980,7 @@ impl KeyLeaseRegistry {
     /// `used_calls` field itself, which revocation leaves at `0`.
     pub fn remaining_calls(env: Env, lease_id: u64) -> Result<u32, Error> {
         let lease = storage::get_lease(&env, lease_id)?;
-        let now = env.ledger().timestamp();
-        if lease.settled || now >= lease.expires_at {
-            return Ok(0);
-        }
-        Ok(lease.allocated_calls.saturating_sub(lease.used_calls))
+        Ok(remaining_calls_for(&lease, env.ledger().timestamp()))
     }
 
     /// Fetch the settlement proposed for a lease.
@@ -1996,14 +2015,8 @@ impl KeyLeaseRegistry {
         if !lease.settled {
             return Ok(lease.locked_deposit);
         }
-        match storage::get_settlement(&env, lease_id) {
-            Ok(settlement) if settlement.state != SettlementState::Finalized => settlement
-                .payout
-                .checked_add(settlement.refund)
-                .ok_or(Error::Overflow),
-            // Revoked leases never have a settlement, and finalized ones hold nothing.
-            _ => Ok(0),
-        }
+        let settlement = storage::get_settlement(&env, lease_id).ok();
+        locked_balance_for(&lease, settlement.as_ref())
     }
 
     /// One bounded page of the service catalogue, ascending by id.
@@ -2431,6 +2444,29 @@ fn transfer_exact(
         return Err(Error::InvalidTokenBehavior);
     }
     Ok(())
+}
+
+/// Compute the remaining allotment from an already-read lease.
+fn remaining_calls_for(lease: &Lease, now: u64) -> u32 {
+    if lease.settled || now >= lease.expires_at {
+        return 0;
+    }
+    lease.allocated_calls.saturating_sub(lease.used_calls)
+}
+
+/// Derive the locked balance without accessing storage.
+fn locked_balance_for(lease: &Lease, settlement: Option<&Settlement>) -> Result<i128, Error> {
+    if !lease.settled {
+        return Ok(lease.locked_deposit);
+    }
+    match settlement {
+        Some(settlement) if settlement.state != SettlementState::Finalized => settlement
+            .payout
+            .checked_add(settlement.refund)
+            .ok_or(Error::Overflow),
+        // Revoked leases never have a settlement, and finalized ones hold nothing.
+        _ => Ok(0),
+    }
 }
 
 /// Calculate a basis-point fee with floor rounding and no overflowing

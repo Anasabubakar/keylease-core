@@ -197,6 +197,35 @@ impl LeaseStatus {
     }
 }
 
+/// A read-only snapshot of a lease and its derived admission state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseBundle {
+    /// The stored lease (including its original allotment).
+    pub lease: Lease,
+    /// Lifecycle status at the current ledger timestamp.
+    pub status: LeaseStatus,
+    /// Calls still available, as returned by the individual view.
+    pub remaining_calls: u32,
+    /// Escrow balance as reported by the individual locked-balance view.
+    pub locked_balance: i128,
+    /// Proposed settlement, including its challenge/finalization state, if any.
+    pub settlement: BundleSettlement,
+}
+
+/// Optional settlement in a lease bundle, represented as a typed union.
+// Keep the bounded settlement inline: Box is not a Soroban ABI type. The
+// union also avoids the SDK testutils XDR conversion gap for Option<Settlement>.
+#[allow(clippy::large_enum_variant)]
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BundleSettlement {
+    /// No settlement record exists.
+    None,
+    /// The stored settlement for the lease.
+    Some(Settlement),
+}
+
 /// A signed statement from an optional attestor that a lease consumed a given
 /// number of calls.
 ///

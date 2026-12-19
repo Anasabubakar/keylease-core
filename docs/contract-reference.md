@@ -91,6 +91,23 @@ therefore part of the deployment's pricing decision, not just its plumbing.
 
 ---
 
+## Challenged settlement with a protocol fee (worked example)
+
+A 500-call lease at `rate_per_call = 1_000_000` locks `500_000_000` stroops.
+With a 10% protocol fee configured, a proposal for 320 verified calls splits as
+`payout = 320_000_000`, `protocol_fee = 32_000_000`, `provider net = 288_000_000`,
+`refund = 180_000_000`. `payout + refund == locked_deposit` at proposal time.
+
+- No challenge: `finalize_settlement` releases 288_000_000 to the provider,
+  32_000_000 to the fee recipient and 180_000_000 to the consumer.
+- Challenge upheld (`resolve_challenge(..., upheld = true)`): the consumer receives
+  the full 500_000_000; the provider and fee recipient receive 0.
+- Challenge rejected (`resolve_challenge(..., upheld = false)`): the original
+  proposal is released unchanged.
+
+See [protocol.md — Challenged settlement with a protocol fee](protocol.md#challenged-settlement-with-a-protocol-fee-worked-example)
+for the full tables and error codes.
+
 ## Constants
 
 Eleven values decide how much money a lease may lock, how much a service may
@@ -439,6 +456,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
 | `get_lease` | `(lease_id: u64) -> Result<Lease, Error>` | Fetch a lease. |
+| `get_lease_bundle` | `(lease_id: u64) -> Result<LeaseBundle, Error>` | Fetch a lease and its derived admission state in a single read. |
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
 | `lease_status` | `(lease_id: u64) -> Result<LeaseStatus, Error>` | Derive the lifecycle status of a lease at the current ledger time. |
 | `service_stats` | `(service_id: u64) -> Result<ServiceStats, Error>` | Lifetime settlement totals for a service: leases settled, calls billed and tokens paid out. |
@@ -614,6 +632,15 @@ the code) or `SchemaVersionUnsupported` (data newer than the code). `init`,
 `propose_upgrade`, `cancel_upgrade`, `execute_upgrade`, `migrate`,
 `bump_service`, `bump_lease` and every view are not gated.
 
+### Storage schema migrations
+
+See [Deployment — Storage schema migrations](deployment.md#storage-schema-migrations)
+and the [Developer guide migration playbook](developer-guide.md#storage-schema-migration-playbook).
+A migration bumps `SCHEMA_VERSION`, adds a bounded `migrate_step` arm, preserves
+legacy decoding, and is executed as propose → wait 24 h → execute → migrate →
+verify `schema_version`. A downgrade leaves the registry stopped with
+`SchemaVersionUnsupported` (39).
+
 ### `propose_admin`
 
 ```rust
@@ -698,7 +725,7 @@ active flag, or transfer a lease deposit.
 | Lease requests and records | `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; views do not extend storage TTLs. | None |
+| Read-only views | `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -1432,9 +1459,9 @@ Three things to read off that table:
 
 ## Read-only views
 
-These require no authorization, and none of them extends a TTL. An extension
-bills the caller for rent across the whole extended horizon, so a "view" that
-performed one could not be used to price a read.
+These require no authorization. Most do not extend a TTL; the legacy
+`get_settlement` and settled-lease `locked_balance` reads may refresh settlement
+and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent.
 
 | View | Signature | Returns |
 | --- | --- | --- |
@@ -1451,6 +1478,7 @@ performed one could not be used to price a read.
 | `get_service` | `(env, service_id: u64) -> Result<Service, Error>` | the `Service`, else `ServiceNotFound` |
 | `services_for_provider` | `(env, provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | one bounded page of the provider's service ids, else `InvalidLimit` |
 | `get_lease` | `(env, lease_id: u64) -> Result<Lease, Error>` | the `Lease`, else `LeaseNotFound` |
+| `get_lease_bundle` | `(env, lease_id: u64) -> Result<LeaseBundle, Error>` | lease, status, remaining calls, locked balance and optional settlement; else `LeaseNotFound` |
 | `quote_lease` | `(env, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | the `locked_deposit` and `expires_at` `create_lease` would produce |
 | `lease_status` | `(env, lease_id: u64) -> Result<LeaseStatus, Error>` | derived status at current ledger time |
 | `remaining_calls` | `(env, lease_id: u64) -> Result<u32, Error>` | calls left; `0` once settled **or** expired |
@@ -1461,6 +1489,37 @@ performed one could not be used to price a read.
 | `service_stats` | `(env, service_id: u64) -> Result<ServiceStats, Error>` | cumulative settled leases / calls / payout, else `ServiceNotFound` |
 | `get_services` | `(env, start: u64, limit: u32) -> Result<ServicePage, Error>` | up to `limit` services, ascending from `start` |
 | `get_leases` | `(env, start: u64, limit: u32) -> Result<LeasePage, Error>` | up to `limit` leases, ascending from `start` |
+
+### Read-only views and storage TTL
+
+| View | Keys read | Extends TTL? |
+| --- | --- | --- |
+| `get_admin` | `Admin` (instance) | no |
+| `get_pending_admin` | `PendingAdmin` (instance) | no |
+| `get_token` | `Token` (instance) | no |
+| `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
+| `version` | contract metadata only | no |
+| `schema_version` | `SchemaVersion` (instance) | no |
+| `code_schema_version` | none (compiled constant) | no |
+| `service_count` | `ServiceCount` (instance) | no |
+| `lease_count` | `LeaseCount` (instance) | no |
+| `get_service` | `Service(u64)` (persistent) | no |
+| `services_for_provider` | `ProviderServices(Address)` plus each `Service(u64)` it lists | no |
+| `get_services` | `Service(u64)` entries in range | no |
+| `get_lease` | `Lease(u64)` (persistent) | no |
+| `get_leases` | `Lease(u64)` entries in range | no |
+| `quote_lease` | `Service(u64)`, `Token` | no |
+| `lease_status` | `Lease(u64)`, `LeaseRevoked(u64)` | no |
+| `remaining_calls` | `Lease(u64)` | no |
+| `locked_balance` | `Lease(u64)`, and `Settlement(u64)` plus `SettlementFee(u64)` when settled | no |
+| `get_settlement` | `Settlement(u64)`, `SettlementFee(u64)` | **yes** (settlement and fee entries) |
+| `is_paused` | `Paused` (instance) | no |
+| `service_stats` | `ServiceStats(u64)` (persistent) | no |
+
+`bump_service` and `bump_lease` are the only entry points that extend a TTL on
+purpose; every other write extends only the entries it rewrites. `bump_lease`
+rejects a settled lease with `LeaseAlreadySettled` (7).
 
 > `remaining_calls` returns `0` as soon as the lease expires, even if calls were
 > never consumed. A caller that wants the raw allotment should read
@@ -1485,6 +1544,16 @@ performed one could not be used to price a read.
 > `next == 0` and `done == true`, not an error. This is a pure read: it extends no
 > TTL at all, neither the listed `Service` records nor the provider's own index
 > entry — see [protocol.md](protocol.md#the-provider-index).
+
+`get_lease_bundle` reads one lease and returns a `LeaseBundle` struct:
+`lease`, `status`, `remaining_calls`, `locked_balance`, and `settlement`.
+The last field is the typed `BundleSettlement` union: `None` for no proposal,
+or `Some(Settlement)` for a pending, challenged or finalized proposal.
+Pending and challenged settlements report `LeaseStatus::Settled`, exactly like
+the individual status view. The locked balance matches the existing view
+(net payout plus refund for an unfinalized settlement, excluding the separate
+fee); zero after finalization or revocation. The bundle makes no writes,
+requires no authorization, and extends neither the lease nor any related TTL.
 
 ### Paging the catalogue
 
@@ -1683,8 +1752,34 @@ the same reason.
 `created_at` was appended to `Lease` after the type had already been published,
 so a lease written by an earlier release is stored without it. `get_lease` reads
 such an entry through a legacy shape and reports `created_at = 0`, meaning the
-creation time is unknown; everything else about the lease is unchanged, so it
-can still be settled or revoked, and the next write stores the current shape.
+creation time is unknown; everything else about the lease is unchanged, so it can still be settled or revoked, and the next write stores the current shape.
+
+### Signed message format
+
+`usage_attestation_message` returns the exact bytes an attestor signs with
+Ed25519 (no pre-hashing). `ATTESTATION_MESSAGE_LEN` is
+`ATTESTATION_DOMAIN.len() + 8 + 8 + 4 + 8 = 57`:
+
+```text
+b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)
+```
+
+Every integer is fixed-width big-endian: zero and maximum-width values keep the
+same length and position.
+
+Pinned vector for `lease_id = 1`, `service_id = 0x0102030405060708`,
+`verified_calls = 0x0a0b0c0d` and `valid_until = 0x1112131415161718`:
+
+```text
+keylease/usage-attestation/v1   29 bytes of ASCII domain separator
+00 00 00 00 00 00 00 01         lease_id        (u64, big-endian)
+01 02 03 04 05 06 07 08         service_id      (u64, big-endian)
+0a 0b 0c 0d                     verified_calls  (u32, big-endian)
+11 12 13 14 15 16 17 18         valid_until     (u64, big-endian)
+```
+
+The test `test_usage_attestation_message_matches_documented_canonical_vector`
+pins these 57 bytes.
 
 ## Storage layout
 

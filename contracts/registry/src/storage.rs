@@ -937,6 +937,13 @@ pub fn save_cancel_request(env: &Env, request: &CancelRequest) {
         .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
 }
 
+/// Look up a settlement without refreshing either its own TTL or the fee TTL.
+pub fn peek_settlement(env: &Env, lease_id: u64) -> Option<Settlement> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Settlement(lease_id))
+}
+
 pub fn get_settlement(env: &Env, lease_id: u64) -> Result<Settlement, Error> {
     let key = DataKey::Settlement(lease_id);
     let settlement = env
